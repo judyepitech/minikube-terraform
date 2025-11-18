@@ -1,0 +1,121 @@
+---
+- name: Déployer l'application TerraCloud
+  hosts: localhost
+  gather_facts: yes
+  
+  vars:
+    project_root: "{{ playbook_dir }}/../.."
+    image_tag: "{{ lookup('env', 'IMAGE_TAG') | default('latest', true) }}"
+  
+  tasks:
+    - name: Vérifier que le cluster est actif
+      command: kubectl cluster-info
+      register: cluster_info
+      changed_when: false
+      
+    - name: Construire l'image Docker de l'application
+      command: docker build -t {{ app_image }}:{{ image_tag }} {{ project_root }}
+      register: docker_build
+      
+    - name: Tag l'image avec 'latest'
+      command: docker tag {{ app_image }}:{{ image_tag }} {{ app_image }}:latest
+      when: image_tag != 'latest'
+      
+    - name: Charger l'image dans Minikube
+      command: minikube image load {{ app_image }}:{{ image_tag }}
+      
+    - name: Charger l'image latest dans Minikube
+      command: minikube image load {{ app_image }}:latest
+      when: image_tag != 'latest'
+      
+    - name: Vérifier les images dans Minikube
+      command: minikube image ls
+      register: minikube_images
+      changed_when: false
+      
+    - name: Appliquer le namespace et secrets
+      command: kubectl apply -f {{ project_root }}/kubernetes/00-namespace.yaml
+      
+    - name: Appliquer MySQL
+      command: kubectl apply -f {{ project_root }}/kubernetes/01-mysql.yaml
+      
+    - name: Attendre que MySQL soit prêt
+      command: kubectl wait --for=condition=ready pod -l app=mysql -n {{ kubernetes_namespace }} --timeout=300s
+      retries: 3
+      delay: 10
+      register: mysql_ready
+      until: mysql_ready.rc == 0
+      
+    - name: Appliquer l'application Laravel
+      command: kubectl apply -f {{ project_root }}/kubernetes/02-app.yaml
+      
+    - name: Attendre le déploiement de l'application
+      command: kubectl rollout status deployment/app -n {{ kubernetes_namespace }} --timeout=300s
+      retries: 3
+      delay: 10
+      register: app_ready
+      until: app_ready.rc == 0
+      
+    - name: Obtenir les pods de l'application
+      command: kubectl get pods -n {{ kubernetes_namespace }} -l app=laravel
+      register: app_pods
+      changed_when: false
+      
+    - name: Exécuter les migrations Laravel
+      command: kubectl exec -n {{ kubernetes_namespace }} deployment/app -- php artisan migrate --force
+      register: migrations
+      ignore_errors: yes
+      
+    - name: Afficher le résultat des migrations
+      debug:
+        msg: "{{ migrations.stdout_lines }}"
+      when: migrations.rc == 0
+      
+    - name: Optimiser Laravel
+      command: kubectl exec -n {{ kubernetes_namespace }} deployment/app -- php artisan config:cache
+      ignore_errors: yes
+      
+    - name: Appliquer l'Ingress
+      command: kubectl apply -f {{ project_root }}/kubernetes/03-ingress.yaml
+      
+    - name: Obtenir l'IP Minikube
+      command: minikube ip
+      register: minikube_ip
+      changed_when: false
+      
+    - name: Obtenir les services
+      command: kubectl get svc -n {{ kubernetes_namespace }}
+      register: services
+      changed_when: false
+      
+    - name: Obtenir les ingress
+      command: kubectl get ingress -n {{ kubernetes_namespace }}
+      register: ingress
+      changed_when: false
+      
+    - name: Afficher le résumé du déploiement
+      debug:
+        msg:
+          - "============================================"
+          - "Déploiement réussi !"
+          - "============================================"
+          - "Image déployée: {{ app_image }}:{{ image_tag }}"
+          - "Namespace: {{ kubernetes_namespace }}"
+          - "IP Minikube: {{ minikube_ip.stdout }}"
+          - ""
+          - "Services:"
+          - "{{ services.stdout }}"
+          - ""
+          - "Ingress:"
+          - "{{ ingress.stdout }}"
+          - ""
+          - "Pour accéder à l'application:"
+          - "1. Ajoutez à /etc/hosts:"
+          - "   echo '{{ minikube_ip.stdout }} terracloud.local' | sudo tee -a /etc/hosts"
+          - "2. Ouvrez: http://terracloud.local"
+          - ""
+          - "Commandes utiles:"
+          - "- Voir les logs: kubectl logs -f deployment/app -n {{ kubernetes_namespace }}"
+          - "- Voir les pods: kubectl get pods -n {{ kubernetes_namespace }}"
+          - "- Accéder au pod: kubectl exec -it deployment/app -n {{ kubernetes_namespace }} -- bash"
+          - "============================================"

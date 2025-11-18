@@ -1,0 +1,161 @@
+name: Deploy TerraCloud to Kubernetes
+
+on:
+  push:
+    branches: 
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - staging
+          - production
+
+env:
+  APP_NAME: terracloud
+  NAMESPACE: terracloud
+
+jobs:
+  build-and-deploy:
+    runs-on: self-hosted
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      
+    - name: Set image tag
+      id: vars
+      run: |
+        echo "IMAGE_TAG=$(echo ${{ github.sha }} | cut -c1-7)" >> $GITHUB_OUTPUT
+        echo "BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> $GITHUB_OUTPUT
+      
+    - name: Check Docker
+      run: |
+        echo "Checking Docker..."
+        docker --version
+        docker ps
+      
+    - name: Check Kubernetes
+      run: |
+        echo "Checking Kubernetes..."
+        kubectl version --client
+        kubectl cluster-info
+      
+    - name: Check Minikube
+      run: |
+        echo "Checking Minikube..."
+        minikube version
+        minikube status
+      
+    - name: Build Docker image
+      run: |
+        echo "Building Docker image..."
+        docker build \
+          --build-arg BUILD_DATE=${{ steps.vars.outputs.BUILD_DATE }} \
+          --build-arg VCS_REF=${{ github.sha }} \
+          -t laravel-app:${{ steps.vars.outputs.IMAGE_TAG }} \
+          -t laravel-app:latest \
+          .
+        echo "Docker image built successfully!"
+      
+    - name: Load images to Minikube
+      run: |
+        echo "Loading images into Minikube..."
+        minikube image load laravel-app:${{ steps.vars.outputs.IMAGE_TAG }}
+        minikube image load laravel-app:latest
+        echo "Images loaded successfully!"
+      
+    - name: Verify images in Minikube
+      run: |
+        echo "Verifying images in Minikube..."
+        minikube image ls | grep laravel-app
+      
+    - name: Deploy to Kubernetes with Ansible
+      env:
+        APP_KEY: ${{ secrets.APP_KEY }}
+        DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        DB_ROOT_PASSWORD: ${{ secrets.DB_ROOT_PASSWORD }}
+        IMAGE_TAG: ${{ steps.vars.outputs.IMAGE_TAG }}
+      run: |
+        echo "Deploying to Kubernetes..."
+        cd ansible
+        ansible-playbook \
+          -i inventory/hosts.yml \
+          playbooks/deploy-app.yml \
+          -v
+      
+    - name: Wait for deployment
+      run: |
+        echo "Waiting for deployment to be ready..."
+        kubectl rollout status deployment/app -n ${{ env.NAMESPACE }} --timeout=300s
+      
+    - name: Run database migrations
+      run: |
+        echo "Running database migrations..."
+        kubectl exec -n ${{ env.NAMESPACE }} deployment/app -- php artisan migrate --force
+      continue-on-error: true
+      
+    - name: Clear and cache config
+      run: |
+        echo "Optimizing Laravel..."
+        kubectl exec -n ${{ env.NAMESPACE }} deployment/app -- php artisan config:cache
+        kubectl exec -n ${{ env.NAMESPACE }} deployment/app -- php artisan route:cache
+        kubectl exec -n ${{ env.NAMESPACE }} deployment/app -- php artisan view:cache
+      continue-on-error: true
+      
+    - name: Run tests
+      run: |
+        echo "Running tests..."
+        kubectl exec -n ${{ env.NAMESPACE }} deployment/app -- php artisan test
+      continue-on-error: true
+      
+    - name: Get deployment status
+      if: always()
+      run: |
+        echo "=== Deployment Status ==="
+        kubectl get all -n ${{ env.NAMESPACE }}
+        echo ""
+        echo "=== Recent Pod Events ==="
+        kubectl get events -n ${{ env.NAMESPACE }} --sort-by='.lastTimestamp' | tail -20
+      
+    - name: Get application logs
+      if: failure()
+      run: |
+        echo "=== Application Logs ==="
+        kubectl logs -n ${{ env.NAMESPACE }} deployment/app --tail=100
+      
+    - name: Display access information
+      if: success()
+      run: |
+        MINIKUBE_IP=$(minikube ip)
+        echo "============================================"
+        echo "🚀 Deployment successful!"
+        echo "============================================"
+        echo "Image: laravel-app:${{ steps.vars.outputs.IMAGE_TAG }}"
+        echo "Namespace: ${{ env.NAMESPACE }}"
+        echo "Minikube IP: $MINIKUBE_IP"
+        echo ""
+        echo "To access the application:"
+        echo "1. Add to /etc/hosts:"
+        echo "   echo '$MINIKUBE_IP terracloud.local' | sudo tee -a /etc/hosts"
+        echo "2. Open: http://terracloud.local"
+        echo ""
+        echo "Useful commands:"
+        echo "- View logs: kubectl logs -f deployment/app -n ${{ env.NAMESPACE }}"
+        echo "- View pods: kubectl get pods -n ${{ env.NAMESPACE }}"
+        echo "- Access pod: kubectl exec -it deployment/app -n ${{ env.NAMESPACE }} -- bash"
+        echo "============================================"
+      
+    - name: Notify on failure
+      if: failure()
+      run: |
+        echo "❌ Deployment failed! Check the logs above for details."

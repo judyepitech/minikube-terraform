@@ -1,0 +1,98 @@
+---
+- name: Setup Kubernetes Cluster pour TerraCloud
+  hosts: localhost
+  gather_facts: yes
+  
+  vars:
+    project_root: "{{ playbook_dir }}/../.."
+  
+  tasks:
+    - name: Vérifier si Terraform est installé
+      command: terraform version
+      register: terraform_check
+      changed_when: false
+      
+    - name: Afficher la version de Terraform
+      debug:
+        msg: "Terraform version: {{ terraform_check.stdout_lines[0] }}"
+      
+    - name: Vérifier si Minikube est installé
+      command: minikube version
+      register: minikube_check
+      changed_when: false
+      
+    - name: Afficher la version de Minikube
+      debug:
+        msg: "Minikube version: {{ minikube_check.stdout_lines[0] }}"
+      
+    - name: Vérifier si Docker est en cours d'exécution
+      command: docker info
+      register: docker_check
+      changed_when: false
+      
+    - name: Initialiser Terraform
+      command: terraform init
+      args:
+        chdir: "{{ project_root }}/terraform"
+      
+    - name: Appliquer la configuration Terraform
+      command: terraform apply -auto-approve
+      args:
+        chdir: "{{ project_root }}/terraform"
+      register: terraform_apply
+      
+    - name: Afficher le résultat Terraform
+      debug:
+        msg: "{{ terraform_apply.stdout_lines }}"
+      
+    - name: Attendre que le cluster soit prêt
+      command: kubectl wait --for=condition=ready node --all --timeout=300s
+      retries: 3
+      delay: 10
+      register: cluster_ready
+      until: cluster_ready.rc == 0
+      
+    - name: Créer le namespace
+      command: kubectl create namespace {{ kubernetes_namespace }} --dry-run=client -o yaml
+      register: namespace_yaml
+      
+    - name: Appliquer le namespace
+      shell: echo "{{ namespace_yaml.stdout }}" | kubectl apply -f -
+      
+    - name: Vérifier les addons Minikube
+      command: minikube addons list
+      register: addons_list
+      changed_when: false
+      
+    - name: Afficher les addons actifs
+      debug:
+        msg: "{{ addons_list.stdout_lines }}"
+      
+    - name: Créer les secrets pour Laravel
+      shell: |
+        kubectl create secret generic laravel-secrets \
+          --from-literal=APP_KEY='{{ lookup('env', 'APP_KEY') | default('base64:DJYTvaRkEZ/YcQsX3TMpB0iCjgme2rhlIOus9A1hnj4=', true) }}' \
+          --from-literal=DB_PASSWORD='{{ lookup('env', 'DB_PASSWORD') | default('Lareussite62@', true) }}' \
+          --from-literal=DB_ROOT_PASSWORD='{{ lookup('env', 'DB_ROOT_PASSWORD') | default('app_root_password', true) }}' \
+          -n {{ kubernetes_namespace }} \
+          --dry-run=client -o yaml | kubectl apply -f -
+      
+    - name: Récupérer l'IP de Minikube
+      command: minikube ip
+      register: minikube_ip
+      changed_when: false
+      
+    - name: Afficher les informations de connexion
+      debug:
+        msg:
+          - "============================================"
+          - "Cluster Kubernetes créé avec succès !"
+          - "============================================"
+          - "Nom du cluster: {{ cluster_name }}"
+          - "Namespace: {{ kubernetes_namespace }}"
+          - "IP Minikube: {{ minikube_ip.stdout }}"
+          - ""
+          - "Prochaines étapes:"
+          - "1. Déployer l'application: ansible-playbook playbooks/deploy-app.yml"
+          - "2. Ajouter à /etc/hosts: echo '{{ minikube_ip.stdout }} terracloud.local' | sudo tee -a /etc/hosts"
+          - "============================================"
